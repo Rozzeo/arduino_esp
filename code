@@ -1,0 +1,209 @@
+/* Project: Automatic Irrigation System + BLE (Nordic UART)
+ * Board:   Seeed XIAO ESP32C6 (Tools > Board > XIAO_ESP32C6)
+ * Core:    esp32 by Espressif 4.x  (new BLE API: #include <BLE.h>)
+ * Enable:  Tools > "USB CDC On Boot" to see Serial output over USB
+ *
+ * Phone (Serial Bluetooth Terminal) commands:
+ *   R      -> send current status line
+ *   S60    -> set watering threshold to 60 (0..100), saved to flash
+ * BLE events are also printed to the Serial Monitor as [BLE] ... lines.
+ */
+#include <EEPROM.h>
+#include <BLE.h>
+
+// Nordic UART Service UUIDs (Serial Bluetooth Terminal / nRF Connect)
+static const BLEUUID SERVICE_UUID("6E400001-B5A3-F393-E0A9-E50E24DCCA9E");
+static const BLEUUID CHARACTERISTIC_UUID_RX("6E400002-B5A3-F393-E0A9-E50E24DCCA9E"); // phone -> board
+static const BLEUUID CHARACTERISTIC_UUID_TX("6E400003-B5A3-F393-E0A9-E50E24DCCA9E"); // board -> phone
+
+// ---- Pins (XIAO ESP32C6 labels -> GPIO) ----
+const int sensorPin      = A0;   // D0  = GPIO0  (soil moisture, analog)
+const int sensorLightPin = A2;   // D2  = GPIO2  (light sensor, analog)
+const int motorPin       = D5;   // D5  = GPIO23 (pump relay / MOSFET)
+const int ledPin         = D10;  // D10 = GPIO18 (external LED)
+const int agentRX        = D7;   // D7  = GPIO17 (UART1 RX)
+const int agentTX        = D6;   // D6  = GPIO16 (UART1 TX)
+
+// ---- Calibration ----
+const int DRY = 300;
+const int WET = 665;
+const int LGT = 300;
+const int DRK = 600;
+const int SN  = 1;
+
+const int thrAddress = 0;
+int debugCounter = 0;
+
+HardwareSerial agentSerial(1);
+
+int sensorValue = 0, humidity = 0, Thr = 50, temp = 0, light = 0;
+
+// ---- BLE state ----
+BLEServer         bleServer;
+BLECharacteristic txChr;
+BLECharacteristic rxChr;
+
+// Events from BLE callbacks are only flagged here and printed/handled in loop()
+volatile bool evConnected = false, evDisconnected = false, evSubscribed = false;
+volatile uint16_t lastSubValue = 0;
+volatile bool bleCmdPending = false;
+String bleCmd;
+
+String statusLine() {
+  return "SN:" + String(SN) +
+         ";P:" + String(Thr) +
+         ";H:" + String(humidity) +
+         ";T:" + String(temp) +
+         ";L:" + String(light);
+}
+
+// Always notify: with no subscriber the stack simply sends nothing.
+void bleSend(const String &line) {
+  if (!txChr) return;
+  String out = line + "\n";
+  txChr.notify((const uint8_t *)out.c_str(), out.length());
+}
+
+void setThreshold(int newThr) {
+  if (newThr >= 0 && newThr <= 100 && Thr != newThr) {
+    Thr = newThr;
+    EEPROM.write(thrAddress, Thr);
+    EEPROM.commit();               // ESP32 only saves after commit()
+  }
+}
+
+void setupBLE() {
+  BLE.begin("XIAO_ESP32C6");
+
+  bleServer = BLE.createServer();
+  bleServer.onConnect([](BLEServer &s, const BLEConnInfo &conn) {
+    evConnected = true;
+  });
+  bleServer.onDisconnect([](BLEServer &s, const BLEConnInfo &conn, uint8_t reason) {
+    evDisconnected = true;
+  });
+  bleServer.advertiseOnDisconnect(true);   // visible again after disconnect
+
+  BLEService svc = bleServer.createService(SERVICE_UUID);
+
+  // TX: board -> phone (notify). CCCD is created automatically.
+  txChr = svc.createCharacteristic(
+    CHARACTERISTIC_UUID_TX,
+    BLEProperty::Read | BLEProperty::Notify,
+    BLEPermission::ReadOpen
+  );
+  txChr.onSubscribe([](BLECharacteristic &c, const BLEConnInfo &conn, uint16_t subValue) {
+    lastSubValue = subValue;
+    evSubscribed = true;
+  });
+
+  // RX: phone -> board (write)
+  rxChr = svc.createCharacteristic(
+    CHARACTERISTIC_UUID_RX,
+    BLEProperty::Write | BLEProperty::WriteNR,
+    BLEPermission::WriteOpen
+  );
+  rxChr.onWrite([](BLECharacteristic &c, const BLEConnInfo &conn) {
+    if (!bleCmdPending) {
+      bleCmd = c.getStringValue();
+      bleCmdPending = true;
+    }
+  });
+
+  bleServer.start();
+
+  BLE.getAdvertising().addServiceUUID(SERVICE_UUID);
+  BLE.startAdvertising();
+}
+
+void handleBleEvents() {
+  if (evConnected)    { evConnected = false;    Serial.println("[BLE] connected"); }
+  if (evDisconnected) { evDisconnected = false; Serial.println("[BLE] disconnected"); }
+  if (evSubscribed)   { evSubscribed = false;   Serial.println("[BLE] notifications " + String(lastSubValue ? "ON" : "OFF")); }
+
+  if (!bleCmdPending) return;
+  String cmd = bleCmd;
+  bleCmdPending = false;
+  Serial.println("[BLE] received: " + cmd);
+  cmd.trim();
+  if (cmd.length() == 0) return;
+
+  char c = toupper(cmd.charAt(0));
+  if (c == 'R') {
+    bleSend(statusLine());
+  } else if (c == 'S') {
+    String num = cmd.substring(1);
+    num.trim();
+    if (num.length() > 0) {
+      setThreshold(num.toInt());
+      bleSend("OK P:" + String(Thr));
+    } else {
+      bleSend("ERR use S<0-100>, e.g. S60");
+    }
+  } else {
+    bleSend("ERR commands: R, S<0-100>");
+  }
+}
+
+void setup() {
+  pinMode(motorPin, OUTPUT);
+  pinMode(ledPin, OUTPUT);
+  digitalWrite(motorPin, LOW);       // pump off at boot
+
+  analogReadResolution(10);          // 0-1023 so DRY/WET still roughly fit
+  Serial.begin(57600);
+  agentSerial.begin(38400, SERIAL_8N1, agentRX, agentTX);
+  agentSerial.setTimeout(50);
+
+  EEPROM.begin(16);
+  Thr = EEPROM.read(thrAddress);     // empty flash reads 255
+  if (Thr > 100 || Thr < 0) Thr = 50;
+
+  setupBLE();
+
+  Serial.println("System Ready - Waiting for Python & BLE...");
+
+  digitalWrite(ledPin, HIGH);
+  delay(500);
+  digitalWrite(ledPin, LOW);
+}
+
+void loop() {
+  sensorValue = analogRead(sensorPin);
+  int rawLight = analogRead(sensorLightPin);
+
+  light    = constrain(((long)(DRK - rawLight)    * 100) / (DRK - LGT), 0, 100);
+  humidity = constrain(((long)(WET - sensorValue) * 100) / (WET - DRY), 0, 100);
+  temp     = (int)temperatureRead();  // ESP32 internal chip sensor, in C
+
+  // ---- BLE events and phone commands ----
+  handleBleEvents();
+
+  // ---- Commands from the Python agent over UART1 ----
+  if (agentSerial.available() > 0) {
+    char command = agentSerial.read();
+    int targetSN = agentSerial.parseInt();
+    if (targetSN == SN) {
+      if (command == 'R') {
+        agentSerial.println(statusLine());
+      } else if (command == 'S') {
+        setThreshold(agentSerial.parseInt());
+      }
+    }
+    while (agentSerial.available() > 0) agentSerial.read();
+  }
+
+  // ---- Telemetry once per second (10 loops x 100 ms) ----
+  if (++debugCounter >= 10) {
+    String payload = statusLine();
+    Serial.println(payload);
+    bleSend(payload);
+    debugCounter = 0;
+  }
+
+  // ---- Pump control ----
+  bool needWater = (humidity < Thr);
+  digitalWrite(motorPin, needWater ? HIGH : LOW);   // pump
+  digitalWrite(ledPin,   needWater ? HIGH : LOW);   // indicator
+  delay(100);
+}
